@@ -1232,6 +1232,10 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if config in ((128, 128, 128, 64), (192, 192, 128, 64)) and not paged_kv:
             # 16 rows per warp, as for 64 x 64: same registers, one CTA per SM.
             return 256
+        if config == (160, 128, 128, 64) and not paged_kv:
+            # hd (160, 128): the 4-warp tile runs at 255 registers with spills; 16 rows per warp
+            # is 7-8% faster (RTX PRO 6000, 16K-token varlen, 14:7 GQA, causal and window 512).
+            return 256
         return 128
 
     def _uses_split_pv_warps(self) -> bool:
