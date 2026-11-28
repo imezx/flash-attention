@@ -2056,8 +2056,12 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    dpsum: Optional[torch.Tensor] = None,
+    lse_log2: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
+    SM12x only: ``dpsum`` / ``lse_log2`` are a precomputed preprocess (see
+    ``flash_attn.cute.sm120.bwd_runtime.scratch_tile_m``), used by the split (deterministic) pass.
 
     The legacy tile, stage, MMA-layout, thread-count, and pack_gqa arguments are ignored:
     BwdConfig owns them. V_in_regs is the only one still read, as the SM90 request.
@@ -2319,6 +2323,7 @@ def _flash_attn_bwd(
             aux_scalars=aux_scalars,
             fake_mode=fake_mode,
             compile_cache=_flash_attn_bwd.compile_cache,
+            **({"dpsum_in": dpsum, "lse_log2_in": lse_log2} if dpsum is not None or lse_log2 is not None else {}),
         )
 
     # Keep accumulator allocation, zeroing, and readback aligned with SM90's swapped MMA.

@@ -52,6 +52,15 @@ def _fused_dq(head_dim: int, head_dim_v: int, deterministic: bool) -> bool:
     )
 
 
+def scratch_tile_m(head_dim: int, head_dim_v: int, qhead_per_kvhead: int, deterministic: bool) -> int:
+    """Row tile of the dPsum / LSE_log2 scratch of a split-pass backward call: each varlen
+    sequence starts at (cu_seqlens_q[b] + b * tile) // tile * tile in a buffer of
+    round_up(total_q + (batch + 1) * tile - 1, tile) rows per head (dense: round_up(seqlen_q, tile)).
+    Callers that precompute dpsum / lse_log2 (flash_attn_bwd's dpsum_in / lse_log2_in) use it."""
+    fused = _fused_dq(head_dim, head_dim_v, deterministic)
+    return dkdv_config(head_dim, head_dim_v, not fused, qhead_per_kvhead)[0]
+
+
 def bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """The dK / dV kernel's tiles as a BwdConfig, for the FA4 interface's shared shape checks
     before it hands the call to flash_attn_bwd, which plans the launch itself."""
@@ -488,7 +497,12 @@ def flash_attn_bwd(
     aux_scalars=None,
     fake_mode: bool,
     compile_cache: dict,
+    dpsum_in=None,
+    lse_log2_in=None,
 ):
+    # dpsum_in / lse_log2_in: precomputed rowsum(dO * O) - dLSE and LSE * log2(e) (+inf past each
+    # sequence's last row, 0 for rows with LSE = -inf) in the padded scratch layout (see
+    # scratch_tile_m); the preprocess kernel is then skipped. Split (deterministic) pass only.
     # Lazy: interface imports this module.
     from flash_attn.cute import utils
     from flash_attn.cute.flash_bwd_postprocess import LearnableSinkBwdTensors
@@ -592,8 +606,18 @@ def flash_attn_bwd(
             _round_up(total_q + cu_seqlens_q.shape[0] * scratch_tile_m - 1, scratch_tile_m),
         )
     head_dim_rounded = _round_up(head_dim, accum_multiple)
-    dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
-    lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
+    precomputed = dpsum_in is not None or lse_log2_in is not None
+    if precomputed:
+        assert dpsum_in is not None and lse_log2_in is not None, "pass both dpsum_in and lse_log2_in"
+        assert not fused and dlse is None, "precomputed dpsum / lse_log2: split pass without dlse only"
+        for name, t in (("dpsum_in", dpsum_in), ("lse_log2_in", lse_log2_in)):
+            assert tuple(t.shape) == tuple(scratch_shape) and t.dtype == torch.float32 and t.is_contiguous(), (
+                f"{name} must be a contiguous float32 {tuple(scratch_shape)} tensor, got {tuple(t.shape)} {t.dtype}"
+            )
+        dpsum, lse_log2 = dpsum_in, lse_log2_in
+    else:
+        dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
+        lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
     if direct_dq:
         # The kernel stores complete dQ tiles; Q tiles that see no key (causal with seqlen_q >
         # seqlen_k, local) are not visited, so their dQ is zeroed here.
@@ -623,23 +647,24 @@ def flash_attn_bwd(
             if fused
             else None
         )
-    _bwd_preprocess(
-        out,
-        dout,
-        dpsum,
-        lse,
-        lse_log2,
-        None if direct_dq else dq_accum,
-        cu_seqlens_q,
-        seqused_q,
-        dlse,
-        dtype,
-        head_dim,
-        head_dim_v,
-        scratch_tile_m,
-        hdim_multiple_of=accum_multiple,
-        fake_mode=fake_mode,
-    )
+    if not precomputed:
+        _bwd_preprocess(
+            out,
+            dout,
+            dpsum,
+            lse,
+            lse_log2,
+            None if direct_dq else dq_accum,
+            cu_seqlens_q,
+            seqused_q,
+            dlse,
+            dtype,
+            head_dim,
+            head_dim_v,
+            scratch_tile_m,
+            hdim_multiple_of=accum_multiple,
+            fake_mode=fake_mode,
+        )
 
     mod_key = (
         utils.hash_callable(score_mod) if score_mod is not None else None,
